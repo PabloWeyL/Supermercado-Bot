@@ -1,8 +1,13 @@
+from config import configuracion as ajustes_bot
+# ======================
+# Import
+# ======================
+
 """Entradas seguras, catálogo, navegador y automatización de supermercados."""
 
 from types import SimpleNamespace
 
-from config.archivos import EXTENSIONES_EXCEL
+from config.archivos import EXTENSIONES_EXCEL, carpeta_no_automate
 from config.base_datos import (
     actualizar_archivo,
     actualizar_cola,
@@ -14,38 +19,7 @@ from config.base_datos import (
     tareas_con_error,
     tareas_pendientes,
 )
-from config.configuracion import (
-    CARPETA_CAPTURAS,
-    EXCEL_ENTRADA,
-    crear_error_arranque,
-    MAX_EXCEL_ENTRADAS_ZIP,
-    MAX_PRODUCTOS_POR_BUSQUEDA,
-    MAX_REINTENTOS,
-    RPA_CAPTURA_PAUSA,
-    RPA_CHROME_HOST,
-    RPA_CHROME_PUERTO,
-    RPA_CHROME_URL,
-    RPA_CIERRE_TIMEOUT,
-    RPA_DOM_REINTENTOS,
-    RPA_ESCRITURA_PAUSA,
-    RPA_ESPERA_MAX,
-    RPA_HEADLESS,
-    RPA_HTTP_TIMEOUT,
-    RPA_JS_PAUSA,
-    RPA_JS_REINTENTOS,
-    RPA_RESULTADOS_INTERVALO,
-    RPA_SONDEO_INTERVALO,
-    RPA_TIMEOUT,
-    RUTA_INPUT,
-    RUTA_TEMPORALES,
-    ahora,
-    obtener_decimal_positivo,
-    obtener_entero_positivo,
-    obtener_logger,
-    obtener_variable_obligatoria,
-    registrar,
-    slug,
-)
+from config.configuracion import crear_error_arranque, RUTA_TEMPORALES, ahora, obtener_decimal_positivo, obtener_entero_positivo, obtener_logger, obtener_variable_obligatoria, registrar, slug
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -182,14 +156,18 @@ ARCHIVO_SESION_CHROME = 'sesion_chrome.json'
 # ======================
 # CONTROL DEL NAVEGADOR CHROME
 # ======================
-def crear_control_chrome(carpeta, puerto=None, timeout=RPA_TIMEOUT, headless=RPA_HEADLESS):
+def crear_control_chrome(carpeta, puerto=None, timeout=None, headless=None):
     """Inicializa el controlador de Chrome con las rutas y opciones del entorno."""
+    if timeout is None:
+        timeout = ajustes_bot.RPA_TIMEOUT
+    if headless is None:
+        headless = ajustes_bot.RPA_HEADLESS
 
     robot = SimpleNamespace()
 
     def consultar_http(ruta, metodo='GET'):
         """Consulta un endpoint local de Chrome y devuelve su respuesta JSON."""
-        with urlopen(Request(robot.url_base + ruta, method=metodo), timeout=RPA_HTTP_TIMEOUT) as respuesta:
+        with urlopen(Request(robot.url_base + ruta, method=metodo), timeout=ajustes_bot.RPA_HTTP_TIMEOUT) as respuesta:
             return json.load(respuesta)
 
     def paginas():
@@ -255,7 +233,7 @@ def crear_control_chrome(carpeta, puerto=None, timeout=RPA_TIMEOUT, headless=RPA
             robot.lanzar()
             limite = time.monotonic() + robot.timeout
             while paginas is None and time.monotonic() < limite:
-                time.sleep(RPA_SONDEO_INTERVALO)
+                time.sleep(ajustes_bot.RPA_SONDEO_INTERVALO)
                 paginas = robot.paginas()
             if paginas is None:
                 raise RuntimeError('Chrome no habilito su conexion de automatizacion')
@@ -377,10 +355,10 @@ def crear_control_chrome(carpeta, puerto=None, timeout=RPA_TIMEOUT, headless=RPA
                 pass
             if puente.poll() is None:
                 try:
-                    puente.wait(timeout=RPA_CIERRE_TIMEOUT)
+                    puente.wait(timeout=ajustes_bot.RPA_CIERRE_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     puente.terminate()
-                    puente.wait(timeout=RPA_CIERRE_TIMEOUT)
+                    puente.wait(timeout=ajustes_bot.RPA_CIERRE_TIMEOUT)
             puente.stdout.close()
         return True
 
@@ -403,10 +381,10 @@ def crear_control_chrome(carpeta, puerto=None, timeout=RPA_TIMEOUT, headless=RPA
     robot.close = close
 
     robot.carpeta = Path(carpeta)
-    robot.puerto = RPA_CHROME_PUERTO if puerto is None else puerto
-    robot.host = RPA_CHROME_HOST
+    robot.puerto = ajustes_bot.RPA_CHROME_PUERTO if puerto is None else puerto
+    robot.host = ajustes_bot.RPA_CHROME_HOST
     host_url = f'[{robot.host}]' if ':' in robot.host else robot.host
-    robot.url_base = RPA_CHROME_URL if puerto is None else f'http://{host_url}:{robot.puerto}'
+    robot.url_base = ajustes_bot.RPA_CHROME_URL if puerto is None else f'http://{host_url}:{robot.puerto}'
     robot.timeout = timeout
     robot.headless = headless
     robot._puente = None
@@ -431,7 +409,7 @@ def crear_sesion_automatizacion(navegador=None):
     def obtener_navegador():
         """Crea Chrome de forma diferida y conserva el mismo controlador dentro de la sesión."""
         if sesion._navegador is None:
-            sesion._navegador = crear_control_chrome(RUTA_TEMPORALES, timeout=RPA_TIMEOUT, headless=RPA_HEADLESS)
+            sesion._navegador = crear_control_chrome(RUTA_TEMPORALES, timeout=ajustes_bot.RPA_TIMEOUT, headless=ajustes_bot.RPA_HEADLESS)
         return sesion._navegador
 
     def cerrar():
@@ -478,8 +456,12 @@ def sesion_automatizacion(sesion=None):
 # ======================
 # FUNCIONES DE JAVASCRIPT Y APERTURA DEL NAVEGADOR
 # ======================
-def evaluar_js(cuerpo, reintentos=RPA_JS_REINTENTOS, pausa=RPA_JS_PAUSA):
+def evaluar_js(cuerpo, reintentos=None, pausa=None):
     """Evalúa JavaScript con intentos y pausas limitados por la configuración."""
+    if reintentos is None:
+        reintentos = ajustes_bot.RPA_JS_REINTENTOS
+    if pausa is None:
+        pausa = ajustes_bot.RPA_JS_PAUSA
     for intento in range(reintentos):
         try:
             salida = obtener_sesion().navegador().dom(cuerpo)
@@ -495,7 +477,7 @@ def abrir_navegador():
     """Abre o reutiliza Chrome y registra el modo de conexión."""
     reutilizada = obtener_sesion().navegador().abrir()
     registrar("Chrome: " + ("sesion reutilizada" if reutilizada else "sesion nueva")
-              + ("; modo sin interfaz" if RPA_HEADLESS else "; ventana maximizada"), "NAVEGADOR")
+              + ("; modo sin interfaz" if ajustes_bot.RPA_HEADLESS else "; ventana maximizada"), "NAVEGADOR")
 
 
 # ======================
@@ -504,9 +486,9 @@ def abrir_navegador():
 def captura_error(nombre_archivo):
     """Guarda una captura de evidencia y registra cualquier fallo de captura."""
     try:
-        Path(CARPETA_CAPTURAS).mkdir(parents=True, exist_ok=True)
-        destino = Path(CARPETA_CAPTURAS) / (nombre_archivo + ".png")
-        time.sleep(RPA_CAPTURA_PAUSA)
+        Path(ajustes_bot.CARPETA_CAPTURAS).mkdir(parents=True, exist_ok=True)
+        destino = Path(ajustes_bot.CARPETA_CAPTURAS) / (nombre_archivo + ".png")
+        time.sleep(ajustes_bot.RPA_CAPTURA_PAUSA)
         obtener_sesion().navegador().snap("page",str(destino))
         return str(destino)
     except Exception as error:
@@ -666,16 +648,16 @@ def describir_error_busqueda(error, estado='error'):
     return 'No se pudo completar la consulta; revisar el registro del proceso.'
 
 
-MAX_ARCHIVO = obtener_entero_positivo('MAX_ARCHIVO')
 
 
-MAX_EXPANDIDO = obtener_entero_positivo('MAX_EXPANDIDO')
 
 
-MAX_FILAS = obtener_entero_positivo('MAX_FILAS')
 
 
-MAX_COLUMNAS = obtener_entero_positivo('MAX_COLUMNAS')
+
+
+
+
 
 
 # ======================
@@ -686,12 +668,12 @@ def validar_contenedor(ruta):
     ruta = Path(ruta)
     if ruta.is_symlink() or not ruta.is_file():
         raise ValueError('El Excel debe ser un archivo regular, sin enlace simbolico')
-    if ruta.stat().st_size > MAX_ARCHIVO:
-        raise ValueError(f'El Excel supera MAX_ARCHIVO ({MAX_ARCHIVO} bytes)')
+    if ruta.stat().st_size > ajustes_bot.MAX_ARCHIVO:
+        raise ValueError(f'El Excel supera MAX_ARCHIVO ({ajustes_bot.MAX_ARCHIVO} bytes)')
     with ruta.open('rb') as origen:
-        contenido = origen.read(MAX_ARCHIVO + 1)
-    if len(contenido) > MAX_ARCHIVO:
-        raise ValueError(f'El Excel supera MAX_ARCHIVO ({MAX_ARCHIVO} bytes)')
+        contenido = origen.read(ajustes_bot.MAX_ARCHIVO + 1)
+    if len(contenido) > ajustes_bot.MAX_ARCHIVO:
+        raise ValueError(f'El Excel supera MAX_ARCHIVO ({ajustes_bot.MAX_ARCHIVO} bytes)')
     if not contenido.startswith(b'PK\x03\x04'):
         raise ValueError('Firma de bytes invalida: se requiere un Excel OOXML, no XLS ni otro formato')
     copia = BytesIO(contenido)
@@ -707,7 +689,7 @@ def validar_zip(copia):
     """Revisa expansión, entradas y contenido activo del contenedor Excel."""
     with ZipFile(copia) as archivo:
         entradas = archivo.infolist()
-        if len(entradas) > MAX_EXCEL_ENTRADAS_ZIP or sum(f.file_size for f in entradas) > MAX_EXPANDIDO:
+        if len(entradas) > ajustes_bot.MAX_EXCEL_ENTRADAS_ZIP or sum(f.file_size for f in entradas) > ajustes_bot.MAX_EXPANDIDO:
             raise ValueError('El Excel supera el limite de contenido expandido o archivos internos')
         if any(f.flag_bits & 1 for f in entradas):
             raise ValueError('No se admiten archivos Excel cifrados')
@@ -735,11 +717,11 @@ def validar_zip(copia):
             parser = parser_xml_seguro() if entrada.filename.casefold().endswith(('.xml', '.rels')) else None
             with archivo.open(entrada) as origen:
                 while True:
-                    bloque = origen.read(min(65536, MAX_EXPANDIDO - total + 1))
+                    bloque = origen.read(min(65536, ajustes_bot.MAX_EXPANDIDO - total + 1))
                     if not bloque:
                         break
                     total += len(bloque)
-                    if total > MAX_EXPANDIDO:
+                    if total > ajustes_bot.MAX_EXPANDIDO:
                         raise ValueError('El Excel supera el limite de contenido expandido')
                     if parser is not None:
                         parser.Parse(bloque, False)
@@ -802,14 +784,14 @@ def agregar_fila_literal(hoja, valores):
 # ======================
 def leer_productos_json(ruta):
     """Productos de parametros web; no requiere ni crea un Excel."""
-    if Path(ruta).stat().st_size > MAX_ARCHIVO:
-        raise ValueError(f'Los productos JSON superan MAX_ARCHIVO ({MAX_ARCHIVO} bytes)')
+    if Path(ruta).stat().st_size > ajustes_bot.MAX_ARCHIVO:
+        raise ValueError(f'Los productos JSON superan ajustes_bot.MAX_ARCHIVO ({ajustes_bot.MAX_ARCHIVO} bytes)')
     with open(ruta, encoding='utf-8') as f:
         contenido = json.load(f)
     registros = contenido.get('productos') if isinstance(contenido, dict) else contenido
     if not isinstance(registros, list) or not registros:
         raise ValueError('Un proceso de supermercados sin Excel necesita productos en sus parametros')
-    if len(registros) > MAX_FILAS:
+    if len(registros) > ajustes_bot.MAX_FILAS:
         raise ValueError('Los productos JSON superan el limite de registros')
     tareas = []
     for numero, item in enumerate(registros, start=1):
@@ -834,7 +816,7 @@ COLUMNAS = ("supermercado", "producto", "marca", "precio_minimo", "precio_maximo
 
 def leer_productos_excel(ruta=None):
     "funcion para leer los productos de excel y procesarlos si es que hay o no"
-    ruta = str(ruta if ruta is not None else EXCEL_ENTRADA)
+    ruta = str(ruta if ruta is not None else ajustes_bot.EXCEL_ENTRADA)
     if not os.path.exists(ruta):
         raise FileNotFoundError("No existe el Excel de entrada: " + ruta)
 
@@ -842,12 +824,12 @@ def leer_productos_excel(ruta=None):
     libro = load_workbook(copia_validada, read_only=True, data_only=False, keep_links=False)
     try:
         hoja = libro.active
-        if (hoja.max_row or 0) > MAX_FILAS + 1 or (hoja.max_column or 0) > MAX_COLUMNAS:
+        if (hoja.max_row or 0) > ajustes_bot.MAX_FILAS + 1 or (hoja.max_column or 0) > ajustes_bot.MAX_COLUMNAS:
             raise ValueError('El Excel supera el limite de filas o columnas')
         hoja.reset_dimensions()
         filas = []
-        for numero, fila in enumerate(hoja.iter_rows(max_col=MAX_COLUMNAS + 1), start=1):
-            if numero > MAX_FILAS + 1:
+        for numero, fila in enumerate(hoja.iter_rows(max_col=ajustes_bot.MAX_COLUMNAS + 1), start=1):
+            if numero > ajustes_bot.MAX_FILAS + 1:
                 raise ValueError('El Excel supera el limite de filas')
             if fila[-1].value is not None:
                 raise ValueError('El Excel supera el limite de columnas')
@@ -951,7 +933,7 @@ def seleccionar_supermercados(valor, supermercados):
 # ======================
 def listar_archivos_entrada(carpeta=None):
     """Lista todos los Excel compatibles de la carpeta y omite archivos de bloqueo."""
-    carpeta = Path(RUTA_INPUT if carpeta is None else carpeta)
+    carpeta = Path(ajustes_bot.RUTA_INPUT if carpeta is None else carpeta)
     return sorted((p for p in carpeta.iterdir()
                    if p.is_file() and p.suffix.lower() in EXTENSIONES_EXCEL
                    and not p.name.startswith('~$')), key=lambda p: p.name.casefold()) if carpeta.is_dir() else []
@@ -960,7 +942,7 @@ def listar_archivos_entrada(carpeta=None):
 def cargar_excel_a_tabla_cola(ruta=None):
     """Carga un Excel concreto o todos los de input y devuelve sus contadores de lectura."""
     logger = obtener_logger("DETAILS")
-    carpeta = Path(RUTA_INPUT)
+    carpeta = Path(ajustes_bot.RUTA_INPUT)
     resumen = {"archivos_leidos": 0, "archivos_error": 0, "tareas_agregadas": 0, "tareas_existentes": 0}
     if ruta is None and not carpeta.is_dir():
         logger.warning("No existe la carpeta de entrada: " + str(carpeta))
@@ -1034,8 +1016,8 @@ def ver_datos_en_tabla_cola():
 def validar_entradas(config, catalogo):
     """Comprueba los archivos y supermercados de las tareas antes de iniciar el negocio."""
     from config import base_datos as bd
-    carpeta = Path(config.RUTA_INPUT)
-    archivos = listar_archivos_entrada(carpeta)
+    carpeta = carpeta_no_automate(config.RUTA_INPUT)
+    archivos = config.filtrar_extensiones_input(listar_archivos_entrada(carpeta))
     for ruta in archivos:
         try:
             for tarea in leer_productos_excel(ruta):
@@ -1046,7 +1028,7 @@ def validar_entradas(config, catalogo):
     for (supermercado,) in pendientes:
         seleccionar_supermercados(supermercado, catalogo)
     if not archivos and not pendientes:
-        raise crear_error_arranque('No hay Excel en input/ ni tareas pendientes o con error en la cola')
+        raise crear_error_arranque('No hay Excel en la carpeta local NO_AUTOMATE (o RUTA_INPUT_EXTERNA) ni tareas pendientes o con error en la cola')
     return len(archivos), len(pendientes)
 
 
@@ -1331,19 +1313,21 @@ def inspeccionar_busqueda(datos_supermercado):
     return datos if isinstance(datos, dict) else {"error": "Respuesta DOM inesperada"}
 
 
-def esperar_productos(datos_supermercado, max_items=MAX_PRODUCTOS_POR_BUSQUEDA, marca=None, precio_minimo=None, precio_maximo=None):
+def esperar_productos(datos_supermercado, max_items=None, marca=None, precio_minimo=None, precio_maximo=None):
     """Espera resultados, aplica filtros y reúne productos hasta el límite configurado."""
+    if max_items is None:
+        max_items = ajustes_bot.MAX_PRODUCTOS_POR_BUSQUEDA
     extractor = obtener_extractor(datos_supermercado)
     if not extractor:
         return []
-    fin = time.monotonic() + RPA_ESPERA_MAX
+    fin = time.monotonic() + ajustes_bot.RPA_ESPERA_MAX
     resultados = []
     vistos = set()
     descartados = {}
     observados = set()
     respuestas_validas = 0
     while time.monotonic() < fin and len(resultados) < max_items:
-        salida = evaluar_js(extractor, reintentos=RPA_DOM_REINTENTOS)
+        salida = evaluar_js(extractor, reintentos=ajustes_bot.RPA_DOM_REINTENTOS)
         if salida:
             try:
                 datos = json.loads(salida)
@@ -1380,7 +1364,7 @@ def esperar_productos(datos_supermercado, max_items=MAX_PRODUCTOS_POR_BUSQUEDA, 
         if len(resultados) >= max_items:
             break
         obtener_sesion().navegador().dom("return window.scrollTo(0, document.body.scrollHeight)")
-        time.sleep(RPA_RESULTADOS_INTERVALO)
+        time.sleep(ajustes_bot.RPA_RESULTADOS_INTERVALO)
     registrar("Lectura de productos: aceptados=" + str(len(resultados)) + "; descartados="
               + json.dumps(descartados, ensure_ascii=False), "SCRAPING")
     if not resultados:
@@ -1435,7 +1419,7 @@ def navegar_busqueda(datos_supermercado, termino):
     if not obtener_sesion().navegador().url(url):
         raise RuntimeError("No se pudo abrir la pagina de " + datos_supermercado["nombre"])
     time.sleep(espera)
-    fin = time.monotonic() + RPA_ESPERA_MAX
+    fin = time.monotonic() + ajustes_bot.RPA_ESPERA_MAX
     while not obtener_sesion().navegador().present(selector):
         salida = evaluar_js(COMPROBAR_ACCESO_JS + "return JSON.stringify({});", reintentos=1)
         try:
@@ -1446,11 +1430,11 @@ def navegar_busqueda(datos_supermercado, termino):
             raise ValueError(estado["error"])
         if time.monotonic() >= fin:
             raise TimeoutError("No se encontro el campo de busqueda: " + selector)
-        time.sleep(RPA_ESCRITURA_PAUSA)
+        time.sleep(ajustes_bot.RPA_ESCRITURA_PAUSA)
 
     if not obtener_sesion().navegador().type(selector, "[clear]" + termino):
         raise RuntimeError("No se pudo escribir o enviar la busqueda en " + datos_supermercado["nombre"])
-    time.sleep(RPA_ESCRITURA_PAUSA)
+    time.sleep(ajustes_bot.RPA_ESCRITURA_PAUSA)
     boton = datos_supermercado.get("selector_enviar_busqueda")
     if boton:
         if not obtener_sesion().navegador().click(boton):
@@ -1461,8 +1445,10 @@ def navegar_busqueda(datos_supermercado, termino):
     return url
 
 
-def buscar_producto(datos_supermercado, termino, max_items=MAX_PRODUCTOS_POR_BUSQUEDA, marca=None, precio_minimo=None, precio_maximo=None):
+def buscar_producto(datos_supermercado, termino, max_items=None, marca=None, precio_minimo=None, precio_maximo=None):
     """Busca un producto y devuelve resultados normalizados que cumplen los filtros."""
+    if max_items is None:
+        max_items = ajustes_bot.MAX_PRODUCTOS_POR_BUSQUEDA
     consulta = termino + " " + marca if marca else termino
     url = navegar_busqueda(datos_supermercado, consulta)
 
@@ -1496,9 +1482,11 @@ def buscar_producto(datos_supermercado, termino, max_items=MAX_PRODUCTOS_POR_BUS
 # ======================
 # FUNCIONES DE PROCESAMIENTO Y REINTENTOS
 # ======================
-def procesar_tarea(datos_supermercado, termino, id_tarea, clave_super, producto, max_items=MAX_PRODUCTOS_POR_BUSQUEDA,
+def procesar_tarea(datos_supermercado, termino, id_tarea, clave_super, producto, max_items=None,
                    marca=None, precio_minimo=None, precio_maximo=None, *, ejecutar_con_reintentos):
     """Ejecuta los reintentos de una consulta y guarda su éxito o su fallo final."""
+    if max_items is None:
+        max_items = ajustes_bot.MAX_PRODUCTOS_POR_BUSQUEDA
     def consultar(intento):
         """Realiza un intento de búsqueda y guarda los productos encontrados."""
         productos = buscar_producto(datos_supermercado, termino, max_items=max_items,
@@ -1517,7 +1505,7 @@ def procesar_tarea(datos_supermercado, termino, id_tarea, clave_super, producto,
 
     try:
         return ejecutar_con_reintentos("Consulta " + clave_super + " - " + producto,
-            consultar, MAX_REINTENTOS, al_fallar=registrar_fallo)
+            consultar, ajustes_bot.MAX_REINTENTOS, al_fallar=registrar_fallo)
     except Exception:
         return False
 

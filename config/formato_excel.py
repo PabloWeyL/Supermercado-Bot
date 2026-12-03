@@ -1,3 +1,7 @@
+# ======================
+# Import
+# ======================
+
 """Estilos de los reportes Excel."""
 
 from openpyxl.styles import Alignment, Font, PatternFill

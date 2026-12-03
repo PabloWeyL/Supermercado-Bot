@@ -32,7 +32,6 @@ token*.json
 *.kdbx
 
 # Entradas, resultados, sesiones del navegador y datos de ejecucion.
-/input/
 /inputs/
 /procesados/
 /reportes/
@@ -220,3 +219,10 @@ test-results/
 
 !/recursos/imagenes/logo_cliente.png
 !/recursos/imagenes/logo_weyland.png
+
+
+# Entradas externas y archivadas por ejecución. Solo se comparte el marcador.
+/input/*
+!/input/NO_AUTOMATE/
+/input/NO_AUTOMATE/*
+!/input/NO_AUTOMATE/.gitkeep

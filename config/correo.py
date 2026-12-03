@@ -1,3 +1,8 @@
+from config import configuracion as ajustes_bot
+# ======================
+# Import
+# ======================
+
 """Envío SMTP y cola persistente de notificaciones por destinatario."""
 
 from config.archivos import crear_error_clasificado, es_error
@@ -15,15 +20,7 @@ import ssl
 import time
 from config import configuracion
 from config.archivos import bloqueo
-from config.configuracion import (
-    EXCEL_SALIDA,
-    NOMBRE_PROCESO_TEXTO,
-    actual,
-    contexto,
-    leer_credencial,
-    obtener_logger,
-    obtener_variable_opcional,
-)
+from config.configuracion import actual, contexto, leer_credencial, obtener_logger, obtener_variable_opcional
 from contextlib import contextmanager
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -43,168 +40,10 @@ def crear_error_entrega(codigo, *, incierto=False, permanente=False):
 # ======================
 # COLA PERSISTENTE DE CORREOS
 # ======================
-def crear_cola_correo(carpeta, max_intentos=5, espera=60):
-    """Prepara la base de notificaciones y valida los límites de recuperación por destinatario."""
-
-    cola = SimpleNamespace()
-
-    @contextmanager
-    def conexion():
-        """Abre una conexión transaccional a la cola SMTP y la cierra siempre."""
-        con = sqlite3.connect(cola.ruta, timeout=configuracion.CORREO_DB_TIMEOUT)
-        con.row_factory = sqlite3.Row
-        con.execute('PRAGMA foreign_keys=ON')
-        try:
-            with con:
-                yield con
-        finally:
-            con.close()
-
-    def registrar(identificador, remitente, destinatarios, mime, datos_contexto):
-        """Conserva un mensaje y sus destinatarios sin duplicar su identificador de envío."""
-        if not 0 < len(mime) <= 30 * 1024 * 1024:
-            raise ValueError('El correo vacio o mayor que 30 MiB no puede encolarse')
-        with cola.conexion() as con:
-            con.execute('INSERT OR IGNORE INTO mensajes VALUES (?,?,?,?,?,?)',
-                (identificador, time.time(), remitente, json.dumps(datos_contexto), mime, hashlib.sha256(mime).hexdigest()))
-            con.executemany("INSERT OR IGNORE INTO destinatarios(mensaje_id,correo,estado) VALUES (?,?,'PENDIENTE')",
-                            [(identificador, correo) for correo in destinatarios])
-        return identificador
-
-    def entregado(identificador):
-        """Indica si todos los destinatarios registrados ya fueron aceptados por SMTP."""
-        with cola.conexion() as con:
-            filas = con.execute('SELECT estado FROM destinatarios WHERE mensaje_id=?', (identificador,)).fetchall()
-        return bool(filas) and all(f['estado'] == 'ENVIADO' for f in filas)
-
-    def cierres_confirmados():
-        """Devuelve los cierres de reporte con aceptación de todos los destinatarios."""
-
-        with cola.conexion() as con:
-            filas = con.execute("""
-                SELECT m.contexto FROM mensajes m
-                JOIN destinatarios d ON d.mensaje_id=m.id
-                WHERE json_extract(m.contexto, '$.evento')='resultados'
-                GROUP BY m.id HAVING COUNT(*)=COUNT(CASE WHEN d.estado='ENVIADO' THEN 1 END)
-            """)
-            return [json.loads(fila[0]) for fila in filas]
-
-    def procesar(enviar, *, solo=None, ahora=None):
-        """Procesa destinatarios pendientes bajo bloqueo y conserva rechazos e intentos inciertos."""
-        ahora = time.time() if ahora is None else ahora
-        with bloqueo(cola.carpeta / 'envio.lock'):
-            with cola.conexion() as con:
-                # No hay otro emisor activo bajo este lock. ENVIANDO es una caida previa.
-                con.execute("UPDATE destinatarios SET estado='INCIERTO',codigo='INTERRUPCION' WHERE estado='ENVIANDO'")
-                sql = "SELECT DISTINCT mensaje_id FROM destinatarios WHERE estado='PENDIENTE' AND proximo<=?"
-                args = [ahora]
-                if solo is not None:
-                    sql += ' AND mensaje_id=?'
-                    args.append(solo)
-                ids = [f[0] for f in con.execute(sql + ' ORDER BY mensaje_id LIMIT 20', args)]
-            for identificador in ids:
-                with cola.conexion() as con:
-                    mensaje = dict(con.execute('SELECT * FROM mensajes WHERE id=?', (identificador,)).fetchone())
-                    filas = con.execute("SELECT correo,intentos FROM destinatarios WHERE mensaje_id=? AND estado='PENDIENTE' AND proximo<=?",
-                                        (identificador, ahora)).fetchall()
-                    destinatarios = [f['correo'] for f in filas]
-                    con.executemany("UPDATE destinatarios SET estado='ENVIANDO',intentos=intentos+1 WHERE mensaje_id=? AND correo=?",
-                                    [(identificador, correo) for correo in destinatarios])
-                try:
-                    if hashlib.sha256(mensaje['mime']).hexdigest() != mensaje['sha256']:
-                        raise crear_error_entrega('CONTENIDO_ALTERADO', permanente=True)
-                    with contexto(json.loads(mensaje['contexto'])):
-                        rechazados = enviar(mensaje['remitente'], destinatarios, mensaje['mime'])
-                    if not isinstance(rechazados, dict) or not set(rechazados) <= set(destinatarios):
-                        raise crear_error_entrega('RESPUESTA_SMTP_INCOMPATIBLE', incierto=True)
-                    estados = {}
-                    for fila in filas:
-                        correo = fila['correo']
-                        if correo not in rechazados:
-                            estados[correo] = ('ENVIADO', 0, 'ACEPTADO_SMTP')
-                        else:
-                            codigo = int(rechazados[correo][0])
-                            agotado = codigo >= 500 or fila['intentos'] + 1 >= cola.max_intentos
-                            estados[correo] = ('AGOTADO' if agotado else 'PENDIENTE',
-                                ahora + min(86400, cola.espera * (2 ** fila['intentos'])), f'SMTP_{codigo}')
-                except Exception as error:
-                    if not es_error(error, 'ErrorEntrega'):
-                        error = crear_error_entrega('RESULTADO_DESCONOCIDO', incierto=True)
-                    estados = {}
-                    for fila in filas:
-                        agotado = error.permanente or fila['intentos'] + 1 >= cola.max_intentos
-                        estado = 'INCIERTO' if error.incierto else ('AGOTADO' if agotado else 'PENDIENTE')
-                        estados[fila['correo']] = (estado, ahora + min(86400, cola.espera * (2 ** fila['intentos'])), error.codigo)
-                with cola.conexion() as con:
-                    con.executemany('UPDATE destinatarios SET estado=?,proximo=?,codigo=? WHERE mensaje_id=? AND correo=?',
-                        [(estado, proximo, codigo, identificador, correo)
-                         for correo, (estado, proximo, codigo) in estados.items()])
-        return cola.resumen(solo=solo)
-
-    def resumen(*, solo=None):
-        """Cuenta los destinatarios por estado, opcionalmente para un mensaje concreto."""
-        with cola.conexion() as con:
-            sql = 'SELECT estado,COUNT(*) AS cantidad FROM destinatarios'
-            args = ()
-            if solo is not None:
-                sql += ' WHERE mensaje_id=?'
-                args = (solo,)
-            return {f['estado']: f['cantidad'] for f in con.execute(sql + ' GROUP BY estado', args)}
-
-    def listar():
-        """Devuelve los destinatarios registrados y sus datos operativos de recuperación."""
-        with cola.conexion() as con:
-            return [dict(f) for f in con.execute('''SELECT mensaje_id,correo,estado,intentos,proximo,codigo
-                FROM destinatarios ORDER BY mensaje_id,correo''')]
-
-    def reactivar(identificador):
-        """Habilita de nuevo destinatarios agotados sin reenviar los ya entregados o inciertos."""
-        with bloqueo(cola.carpeta / 'envio.lock'), cola.conexion() as con:
-            con.execute("UPDATE destinatarios SET estado='PENDIENTE',intentos=0,proximo=0 WHERE mensaje_id=? AND estado='AGOTADO'", (identificador,))
-
-    def resolver_incierto(identificador, entregado, destinatario=None):
-        """Registra la resolución manual de una entrega incierta por mensaje o destinatario."""
-        with bloqueo(cola.carpeta / 'envio.lock'), cola.conexion() as con:
-            sql = "UPDATE destinatarios SET estado=?,intentos=0,proximo=0,codigo='RESUELTO_OPERADOR' WHERE mensaje_id=? AND estado='INCIERTO'"
-            args = ['ENVIADO' if entregado else 'PENDIENTE', identificador]
-            if destinatario is not None:
-                sql += ' AND correo=?'
-                args.append(destinatario.casefold())
-            return con.execute(sql, args).rowcount
-
-    cola.conexion = conexion
-    cola.registrar = registrar
-    cola.entregado = entregado
-    cola.cierres_confirmados = cierres_confirmados
-    cola.procesar = procesar
-    cola.resumen = resumen
-    cola.listar = listar
-    cola.reactivar = reactivar
-    cola.resolver_incierto = resolver_incierto
-
-    cola.carpeta = Path(carpeta).resolve()
-    cola.carpeta.mkdir(parents=True, exist_ok=True)
-    cola.ruta = cola.carpeta / 'correos.db'
-    cola.max_intentos, cola.espera = max_intentos, espera
-    if not 1 <= max_intentos <= 20 or not 1 <= espera <= 86400:
-        raise ValueError('Limites de reintento de correo invalidos')
-    with cola.conexion() as con:
-        con.executescript('''
-            CREATE TABLE IF NOT EXISTS mensajes (
-                id TEXT PRIMARY KEY, creado REAL NOT NULL, remitente TEXT NOT NULL,
-                contexto TEXT NOT NULL, mime BLOB NOT NULL, sha256 TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS destinatarios (
-                mensaje_id TEXT NOT NULL REFERENCES mensajes(id), correo TEXT NOT NULL,
-                estado TEXT NOT NULL CHECK(estado IN ('PENDIENTE','ENVIANDO','ENVIADO','INCIERTO','AGOTADO')),
-                intentos INTEGER NOT NULL DEFAULT 0, proximo REAL NOT NULL DEFAULT 0, codigo TEXT,
-                PRIMARY KEY(mensaje_id, correo));
-            CREATE INDEX IF NOT EXISTS idx_correo_pendiente ON destinatarios(estado, proximo);
-        ''')
-    return cola
 
 
 
-MAX_ADJUNTOS_BYTES = configuracion.obtener_entero_positivo('MAX_ADJUNTOS_BYTES')
+MAX_ADJUNTOS_BYTES = None
 
 
 # ======================
@@ -235,13 +74,13 @@ def adjuntar(mensaje, rutas):
     for ruta in rutas or []:
         if not ruta or not Path(ruta).is_file() or Path(ruta).is_symlink():
             raise ValueError('Falta un adjunto regular del correo; no se enviara incompleto')
-        if Path(ruta).stat().st_size > MAX_ADJUNTOS_BYTES - total:
-            raise ValueError(f'Los adjuntos superan MAX_ADJUNTOS_BYTES ({MAX_ADJUNTOS_BYTES} bytes)')
+        if Path(ruta).stat().st_size > configuracion.obtener_entero_positivo('MAX_ADJUNTOS_BYTES') - total:
+            raise ValueError(f'Los adjuntos superan MAX_ADJUNTOS_BYTES (limite configurado)')
         with open(ruta, "rb") as archivo:
-            contenido = archivo.read(MAX_ADJUNTOS_BYTES - total + 1)
+            contenido = archivo.read(configuracion.obtener_entero_positivo('MAX_ADJUNTOS_BYTES') - total + 1)
         total += len(contenido)
-        if total > MAX_ADJUNTOS_BYTES:
-            raise ValueError(f'Los adjuntos superan MAX_ADJUNTOS_BYTES ({MAX_ADJUNTOS_BYTES} bytes)')
+        if total > configuracion.obtener_entero_positivo('MAX_ADJUNTOS_BYTES'):
+            raise ValueError(f'Los adjuntos superan MAX_ADJUNTOS_BYTES (limite configurado)')
         adjunto = MIMEApplication(contenido, _substype="octet-stream")
         adjunto.add_header("Content-Disposition", "attachment", filename=Path(ruta).name)
         mensaje.attach(adjunto)
@@ -308,7 +147,7 @@ def enviar_email(titulo, texto, destinatarios=None, adjuntos=None, *, evento=Non
         mensaje["From"] = f"Weyland <{remitente}>"
         mensaje["To"] = ", ".join(destinatarios)
         cuerpo = EmailMessage()
-        preparar_cuerpo_html(cuerpo, configuracion.RUTA_PROYECTO, NOMBRE_PROCESO_TEXTO,
+        preparar_cuerpo_html(cuerpo, configuracion.RUTA_PROYECTO, ajustes_bot.NOMBRE_PROCESO_TEXTO,
                              obtener_variable_opcional("NOMBRE_CLIENTE", ""), titulo, texto)
         mensaje.attach(cuerpo)
         adjuntar(mensaje, adjuntos)
@@ -350,7 +189,8 @@ def obtener_cola():
 
 def ruta_cola():
     """Resuelve el directorio persistente de notificaciones pendientes."""
-    return Path(obtener_variable_opcional('CORREO_PENDIENTES_DIR') or configuracion.RUTA_TEMPORALES / 'correos')
+    from config.archivos import ruta_reproceso
+    return ruta_reproceso(obtener_variable_opcional('CORREO_PENDIENTES_DIR') or configuracion.RUTA_TEMPORALES / 'correos')
 
 
 # ======================
@@ -440,7 +280,7 @@ def enviar_correo_inicial():
         return False
     logger = obtener_logger("CORREO")
     logger.info('ENVIANDO CORREO INICIAL')
-    return notificar(f"Inicio del proceso: {NOMBRE_PROCESO_TEXTO}", "El proceso " + NOMBRE_PROCESO_TEXTO + " ha iniciado." + referencia_web(), evento="inicio")
+    return notificar(f"Inicio del proceso: {ajustes_bot.NOMBRE_PROCESO_TEXTO}", "El proceso " + ajustes_bot.NOMBRE_PROCESO_TEXTO + " ha iniciado." + referencia_web(), evento="inicio")
 
 
 def referencia_web():
@@ -455,13 +295,13 @@ def enviar_correo_error(mensaje, adjuntos=None):
     """Construye el aviso de fallo y sus adjuntos para la lista de errores."""
     logger = obtener_logger("CORREO")
     logger.info('ENVIANDO CORREO POR ERROR')
-    return notificar(f"Error del proceso: {NOMBRE_PROCESO_TEXTO}",
+    return notificar(f"Error del proceso: {ajustes_bot.NOMBRE_PROCESO_TEXTO}",
                      f"El proceso ha fallado:\n\n{mensaje}{referencia_web()}", adjuntos, evento="error")
 
 
 def enviar_correo_reporte(resumen=None, mensaje=None, adjuntos=None):
     """Resume búsquedas e incidencias y adjunta el Excel y las capturas disponibles."""
-    titulo = f"Fin del proceso: {NOMBRE_PROCESO_TEXTO}"
+    titulo = f"Fin del proceso: {ajustes_bot.NOMBRE_PROCESO_TEXTO}"
     if resumen is None:
         return notificar(titulo, mensaje, adjuntos, evento="resultados")
     texto = "Scraping terminado. OK " + str(resumen["ok"]) + " | Errores: " + str(resumen["errores"]) + referencia_web()
@@ -475,7 +315,12 @@ def enviar_correo_reporte(resumen=None, mensaje=None, adjuntos=None):
         texto += "\n\nProductos no encontrados / con error:"
         for producto, supermercado, error in fallos:
             texto += "\n- " + str(producto) + " (" + str(supermercado) + "): " + str(error)
-    adjuntos = [EXCEL_SALIDA]
+    from config.archivos import REPROCESO_CARPETA, ruta_reproceso
+    original = Path(ajustes_bot.EXCEL_SALIDA)
+    if REPROCESO_CARPETA.get():
+        from config.base_datos import id_ejecucion_operativo
+        original = ruta_reproceso(original.parent / str(id_ejecucion_operativo())) / original.name
+    adjuntos = [original]
     capturas = resumen.get("capturas") or []
     adjuntos.extend(capturas)
     if capturas:
@@ -485,5 +330,9 @@ def enviar_correo_reporte(resumen=None, mensaje=None, adjuntos=None):
 def enviar_correo_sin_datos():
     """Avisa que no hay productos de entrada para procesar."""
 
-    return notificar(f"Sin datos para procesar: {NOMBRE_PROCESO_TEXTO}",
+    return notificar(f"Sin datos para procesar: {ajustes_bot.NOMBRE_PROCESO_TEXTO}",
                      "No se encontraron archivos de entrada." + referencia_web(), evento="resultados")
+
+
+# SQL del outbox centralizado; se conserva el contrato público de correo.
+from config.base_datos import crear_cola_correo

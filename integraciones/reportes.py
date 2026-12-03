@@ -1,9 +1,14 @@
+from config import configuracion as ajustes_bot
+# ======================
+# Import
+# ======================
+
 """Reportes y resumen público de resultados del proceso."""
 
 from config.archivos import rutas_ejecucion, guardar_json, reemplazar_atomico
 from config.archivos import crear_error_weyland
-from config.base_datos import datos_auditoria_reporte, datos_reporte, resumen_ejecucion
-from config.configuracion import EXCEL_SALIDA, RUTA_REPORTES, contexto, metadatos, obtener_logger
+from config.base_datos import datos_auditoria_reporte, datos_reporte, id_ejecucion_operativo, resumen_ejecucion
+from config.configuracion import RUTA_REPORTES, contexto, metadatos, obtener_logger
 from config.formato_excel import aplicar_formato_salida_excel
 from integraciones.supermercados import (
     agregar_fila_literal,
@@ -20,7 +25,7 @@ from uuid import uuid4
 # ======================
 # FUNCIONES DE GENERACIÓN DEL REPORTE EXCEL
 # ======================
-def generar_resultados_excel():
+def generar_resultados_excel(destino=None):
     """Genera el Excel de resultados e incidencias y su trazabilidad dentro del contexto de ejecución."""
     with contexto():
         encontrados, incidencias = datos_reporte()
@@ -29,7 +34,8 @@ def generar_resultados_excel():
             filas.append((producto, None, None, None, fecha, supermercado,
                           describir_error_busqueda(error, estado), marca, minimo, maximo))
 
-        RUTA_REPORTES.mkdir(parents=True, exist_ok=True)
+        if destino is None:
+            RUTA_REPORTES.mkdir(parents=True, exist_ok=True)
         libro = Workbook()
         hoja = libro.active
         hoja.title = "resultados"
@@ -66,7 +72,11 @@ def generar_resultados_excel():
             for registro in registros:
                 agregar_fila_literal(vista, registro)
             aplicar_formato_salida_excel(vista)
-        salida = Path(EXCEL_SALIDA)
+        from config.archivos import REPROCESO_CARPETA, ruta_reproceso
+        original = Path(ajustes_bot.EXCEL_SALIDA)
+        salida = (Path(destino) if destino is not None else
+                  ruta_reproceso(original.parent / str(id_ejecucion_operativo())) / original.name
+                  if REPROCESO_CARPETA.get() else original)
         temporal = salida.with_name(f'.{salida.stem}_{uuid4().hex}.xlsx')
         try:
             salida.parent.mkdir(parents=True, exist_ok=True)
@@ -76,8 +86,9 @@ def generar_resultados_excel():
             libro.close()
             temporal.unlink(missing_ok=True)
         nombre = 'trazabilidad_' + str(datos.get('activacion_id') or 'sin_activacion') + '.json'
-        guardar_json(Path(EXCEL_SALIDA).parent / nombre, datos)
+        guardar_json(salida.parent / nombre, datos)
         obtener_logger("REPORTE").info("EXCEL DE SALIDA GENERADO CON %s FILAS", len(filas))
+        return salida
 
 
 # ======================
@@ -96,7 +107,13 @@ def crear_error_proceso_bot(mensaje, resumen=None, estado_bot='ERROR'):
 # ======================
 def leer_resumen(carpeta):
     """Calcula resultados, observaciones, errores y pendientes desde la base aislada de la ejecución."""
-    datos = resumen_ejecucion(rutas_ejecucion(carpeta).base_datos)
+    import json
+    unidad = Path(carpeta) / 'datos/unidad_canonica.json'
+    if unidad.is_file():
+        contexto = json.loads(unidad.read_text(encoding='utf-8'))
+        datos = resumen_ejecucion(Path(contexto['db']), contexto['id_ejecucion'])
+    else:
+        datos = resumen_ejecucion(rutas_ejecucion(carpeta).base_datos)
     if datos is None:
         return None
     tareas = datos['tareas']

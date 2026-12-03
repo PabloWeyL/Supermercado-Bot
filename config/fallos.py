@@ -9,7 +9,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 
-RUTA_BASE = Path(__file__).resolve().parent.parent
+from config.archivos import (
+    fecha_id_ejecucion,
+    RUTA_PROYECTO,
+)
+
+
+RUTA_BASE = RUTA_PROYECTO
 
 
 # ======================
@@ -26,7 +32,7 @@ def registrar_fallo(modulo, error, intentos=None, datos_observados=None, descart
                         or (identificador.get() if identificador is not None else None)
                         or getattr(configuracion, "id_ejecucion", None) or "SIN_ID")
         id_ejecucion = re.sub(r"[^A-Za-z0-9_-]", "_", str(id_ejecucion))[:64]
-        nombre_proceso = getattr(configuracion, "NOMBRE_PROCESO", RUTA_BASE.name)
+        nombre_proceso = str(getattr(configuracion, "NOMBRE_PROCESO", None) or RUTA_BASE.name)
         nombre_proceso = re.sub(r"[^A-Za-z0-9_-]", "_", nombre_proceso).upper()
         modulo = " ".join(re.findall(r"[\w-]+", str(modulo).replace("_", " ").upper()))[:100]
         ahora = datetime.now()
@@ -43,14 +49,42 @@ def registrar_fallo(modulo, error, intentos=None, datos_observados=None, descart
         ]
         if type(intentos) is int and intentos >= 0:
             lineas.append(f"- Intentos: {intentos}")
+        if datos_observados is None:
+            contexto = getattr(error, 'contexto_trazabilidad', None)
+            if isinstance(contexto, dict):
+                datos_observados = {'solicitud_id': contexto.get('solicitud_id')}
         datos = contexto_seguro(id_ejecucion, ahora, datos_observados)
         lineas.extend(linea for linea in datos if linea.startswith("- Duración:"))
         marcos, origen = traza_segura(error.__traceback__)
         observaciones = [linea for linea in datos if linea.startswith(("- Extensión", "- ID de solicitud"))]
+        # El diagnóstico admite nombres técnicos de una lista fija, nunca
+        # el texto de la excepción ni los valores del archivo privado.
+        permitidas = {
+            'MODULO_ACME','MODULO_SCRAPING','MODULO_AUTOMATIZACION_SUPERMERCADOS',
+            'MODULO_REPORTE','MODULO_CORREO','MODULO_CORREO_INICIAL','ACME_HEADLESS',
+            'RPA_HEADLESS','BACKEND_ACTIVO','BACKEND_REFRESH_ACTIVO','BACKEND_PERMITIR_HTTP_LOCAL',
+            'MAX_REINTENTOS','MAX_REINTENTOS_CORREO','ACME_MAX_INTENTOS',
+            'ACME_TIMEOUT','RPA_TIMEOUT','RPA_ESPERA_MAX','AUTOMATE_TIMEOUT_SEGUNDOS',
+            'BACKEND_TIMEOUT_CONEXION','BACKEND_TIMEOUT_LECTURA','DB_TIMEOUT','CORREO_DB_TIMEOUT',
+            'AUTOMATE_CIERRE','AUTOMATE_VERSION_BOT','AUTOMATE','RUTA_BASE','DB_SQLITE',
+            'DB_PATH','ACME_DB','EXCEL_ENTRADA','ACME_FILTROS','EXCEL_REPORTES_MENSUALES',
+            'ACME_REPORTES_INPUT','CARPETA_DESCARGAS','ACME_DESCARGAS','ACME_CORREO_ACTIVO',
+            'AUTOMATE_URL'
+        }
+        reglas = getattr(error, 'reglas_configuracion', ())
+        if isinstance(reglas, (tuple, list)):
+            variables = sorted({nombre for regla in reglas if isinstance(regla, str)
+                                for nombre in re.findall(r'\b[A-Z][A-Z0-9_]+\b', regla)
+                                if nombre in permitidas})
+            if variables:
+                observaciones.append('- Variables de configuración inválidas: ' + ', '.join(variables))
         estado = [linea for linea in datos if linea.startswith(("- Estado de Queue", "- Details"))]
         recientes = ultimos_registros_seguros(getattr(configuracion, "RUTA_LOG_ACTUAL", None), id_ejecucion)
+        motivo = f"{categoria}. El texto original se omite por seguridad."
+        if categoria == "ErrorWeyland" and getattr(error, "tipo", None) == "MAQUINA_NO_ASIGNADA":
+            motivo = "[MAQUINA_NO_ASIGNADA] La ejecución está asignada a otra máquina."
         secciones = (
-            ("1. Qué falló", [f"{categoria}. El texto original se omite por seguridad."]),
+            ("1. Qué falló", [motivo]),
             ("2. Dónde", [f"Origen: {origen}"] if origen else []),
             ("3. Traceback sanitizado", [f"- {marco}" for marco in marcos]),
             ("4. Código donde falló", [f"Consultar {origen} en el repositorio."] if origen else []),
@@ -73,7 +107,7 @@ def registrar_fallo(modulo, error, intentos=None, datos_observados=None, descart
         carpeta.mkdir(parents=True, exist_ok=True)
         for milisegundos in range(1000):
             instante = ahora + timedelta(milliseconds=milisegundos)
-            ruta = carpeta / f"FALLO_{id_ejecucion}_{instante:%H%M%S}_{instante.microsecond // 1000:03d}.md"
+            ruta = carpeta / f"FALLO_{id_ejecucion}_{instante:%Y%m%d_%H%M%S}_{instante.microsecond // 1000:03d}.md"
             try:
                 with ruta.open("x", encoding="utf-8") as archivo:
                     archivo.write("\n".join(lineas) + "\n")
@@ -93,14 +127,10 @@ def contexto_seguro(id_ejecucion, ahora, datos):
     """Admite solo campos estructurados conocidos y evita consultas durante el fallo."""
 
     lineas = []
-    if re.fullmatch(r"[0-9]{8}_[0-9]{6}", id_ejecucion):
-        try:
-            inicio = datetime.strptime(id_ejecucion, "%d%m%Y_%H%M%S")
-        except ValueError:
-            inicio = None
-        if inicio is not None and inicio <= ahora:
-            duracion = ahora - inicio
-            lineas.append(f"- Duración: {str(duracion).split('.')[0]}")
+    inicio = fecha_id_ejecucion(id_ejecucion)
+    if inicio is not None and inicio <= ahora:
+        duracion = ahora - inicio
+        lineas.append(f"- Duración: {str(duracion).split('.')[0]}")
     if not isinstance(datos, dict):
         return lineas
     extension = datos.get("extension_entrada")
@@ -110,7 +140,7 @@ def contexto_seguro(id_ejecucion, ahora, datos):
     if type(solicitud) is int and solicitud > 0:
         lineas.append(f"- ID de solicitud Weyland: {solicitud}")
     estado = datos.get("estado_queue")
-    if isinstance(estado, str) and estado in ("PENDIENTE", "EN_EJECUCION", "PROCESADO", "FINALIZADO", "ERROR"):
+    if isinstance(estado, str) and estado in ("PENDIENTE", "EN_EJECUCION", "FINALIZADO_CON_ERROR", "FINALIZADO", "ERROR"):
         lineas.append(f"- Estado de Queue: {estado}")
     conteo = datos.get("conteo_details")
     if isinstance(conteo, dict):
@@ -166,11 +196,14 @@ def preparar_consola(logger):
     """Da formato a los avisos que se emiten antes de configurar el log mensual."""
     if logger.handlers:
         return
+    FORMATO_LOG = '%(asctime)s [%(levelname)s] [%(name)s] [ID:%(id_ejecucion)s] [%(modulo)s] [SOLICITUD:%(solicitud_id)s] [EJECUCION_WEB:%(ejecucion_web_id)s] [ACTIVACION:%(activacion_id)s] %(message)s'
     consola = logging.StreamHandler()
     consola.setFormatter(logging.Formatter(
-        "%(asctime)s [%(levelname)s] [%(name)s] [ID:%(id_ejecucion)s] [%(modulo)s] %(message)s",
+        FORMATO_LOG,
         datefmt="%Y-%m-%d %H:%M:%S",
-        defaults={"id_ejecucion": "SIN_ID", "modulo": "CONFIGURACION"},
+        defaults={"id_ejecucion": "SIN_ID", "modulo": "CONFIGURACION",
+                  "solicitud_id": "SIN_SOLICITUD", "ejecucion_web_id": "SIN_SOLICITUD",
+                  "activacion_id": "SIN_ACTIVACION"},
     ))
     consola.addFilter(filtrar_excepcion)
     logger.setLevel(logging.INFO)
@@ -223,5 +256,18 @@ def limpiar_archivos_antiguos(carpeta, patron, meses):
     anio, mes_cero = divmod(indice, 12)
     limite = datetime(anio, mes_cero + 1, 1).timestamp()
     for ruta in carpeta.glob(patron):
-        if ruta.is_file() and not ruta.is_symlink() and ruta.stat().st_mtime < limite:
+        if not ruta.is_file() or ruta.is_symlink():
+            continue
+        if patron == 'FALLO_*.md':
+            marca = re.search(r'_(\d{8}_\d{6})_\d{3}(?:_\d+)?\.md$', ruta.name)
+            try:
+                if marca is None:
+                    raise ValueError
+                fecha = datetime.strptime(marca[1], '%Y%m%d_%H%M%S').timestamp()
+            except ValueError:
+                logging.getLogger('FALLOS').warning('Se conserva un fallo con fecha no interpretable')
+                continue
+        else:
+            fecha = ruta.stat().st_mtime
+        if fecha < limite:
             ruta.unlink(missing_ok=True)
